@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-ndjson`: Pure-Rattle NDJSON (`.jsonl`) & RFC 7464 JSON Text Sequences (`0x1E` RS).
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Streaming newline-delimited JSON (`application/x-ndjson`) writer & incremental chunked reader
+//! - RFC 7464 JSON Text Sequences (`application/json-seq`) `0x1E` RS + `0x0A` LF framing & recovery
+//! - Byte-offset cursor tracking for resumable log tailing and chunked HTTP trade exports.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const RECORD_SEPARATOR: u8 = 0x1E;
+
+/// Formats a slice of single-line JSON payloads into NDJSON (`\n`-delimited).
+pub fn encode_ndjson(records: &[String]) -> String {
+    let mut out = String::new();
+    for rec in records {
+        let compact = rec.replace('\r', "").replace('\n', " ");
+        out.push_str(compact.trim());
+        out.push('\n');
+    }
+    out
+}
+
+/// Formats a slice of JSON payloads into an RFC 7464 `application/json-seq` byte stream (`0x1E <json> 0x0A`).
+pub fn encode_json_seq(records: &[String]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for rec in records {
+        out.push(RECORD_SEPARATOR);
+        out.extend_from_slice(rec.trim().as_bytes());
+        out.push(b'\n');
+    }
+    out
+}
+
+/// Incremental streaming NDJSON decoder supporting arbitrary chunk boundaries and byte-offset tracking.
+#[derive(Clone, Debug)]
+pub struct NdjsonDecoder {
+    buf: Vec<u8>,
+    bytes_consumed: usize,
+    records_emitted: usize,
+}
+
+impl NdjsonDecoder {
+    pub fn new() -> NdjsonDecoder {
+        NdjsonDecoder {
+            buf: Vec::new(),
+            bytes_consumed: 0,
+            records_emitted: 0,
+        }
+    }
+
+    pub fn bytes_consumed(&self) -> usize {
+        self.bytes_consumed
+    }
+
+    pub fn records_emitted(&self) -> usize {
+        self.records_emitted
+    }
+
+    /// Feeds raw bytes and returns all complete non-empty JSON lines decoded so far.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for i in 0..self.buf.len() {
+            if self.buf[i] == b'\n' {
+                let mut end = i;
+                if end > start && self.buf[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                if let Ok(line) = core::str::from_utf8(&self.buf[start..end]) {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        out.push(String::from(trimmed));
+                        self.records_emitted += 1;
+                    }
+                }
+                self.bytes_consumed += i + 1 - start;
+                start = i + 1;
+            }
+        }
+        if start > 0 {
+            self.buf.drain(0..start);
+        }
+        out
+    }
+
+    /// Flushes any trailing line without a final newline.
+    pub fn finish(&mut self) -> Option<String> {
+        if self.buf.is_empty() {
+            return None;
+        }
+        let rem = core::mem::take(&mut self.buf);
+        self.bytes_consumed += rem.len();
+        let s = String::from_utf8(rem).ok()?;
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            self.records_emitted += 1;
+            Some(String::from(trimmed))
+        }
+    }
+}
+
+/// Decodes an RFC 7464 JSON Text Sequence (`0x1E <json> 0x0A`), skipping truncated/empty records per §2.2.
+pub fn decode_json_seq(bytes: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i] != RECORD_SEPARATOR {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        i += 1; // skip RS
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != RECORD_SEPARATOR {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'\n' {
+            if let Ok(s) = core::str::from_utf8(&bytes[start..i]) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    out.push(String::from(t));
+                }
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ndjson_chunked_streaming_and_rfc7464_json_seq_roundtrip() {
+        let recs = vec![
+            String::from("{\"fill\":1,\"px\":10000}"),
+            String::from("{\"fill\":2,\"px\":10150}"),
+            String::from("{\"fill\":3,\"px\":9950}"),
+        ];
+        let nd = encode_ndjson(&recs);
+        let b = nd.as_bytes();
+        let mut dec = NdjsonDecoder::new();
+        let mut got = dec.feed(&b[..10]);
+        assert!(got.is_empty());
+        got.extend(dec.feed(&b[10..35]));
+        got.extend(dec.feed(&b[35..]));
+        if let Some(last) = dec.finish() {
+            got.push(last);
+        }
+        assert_eq!(got, recs);
+        assert_eq!(dec.records_emitted(), 3);
+        assert_eq!(dec.bytes_consumed(), b.len());
+
+        let seq = encode_json_seq(&recs);
+        assert_eq!(seq[0], RECORD_SEPARATOR);
+        assert_eq!(decode_json_seq(&seq), recs);
+    }
+}

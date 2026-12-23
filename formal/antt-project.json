@@ -1,0 +1,6 @@
+{
+  "name": "rattle_ndjson_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

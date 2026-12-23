@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Mechanized AnTT formal verification suite for rattle-ndjson (record, stride & canonical stream bounds).
+from std.Nat use add-sub_cancel, add-sub_cancel_left, add-sub_of_le, add_assoc, le_trans, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from std.Path use ◌≡◌
+
+pub record StreamRecord : Type 0 where
+  pub prefix_len : ℕ
+  pub payload_len : ℕ
+  pub delim_len : ℕ
+
+unfoldable pub record_total : StreamRecord → ℕ
+record_total r = (r.prefix_len + r.payload_len) + r.delim_len
+
+pub theorem_strip_delim :
+    (r : StreamRecord) → record_total r - r.delim_len ≡ r.prefix_len + r.payload_len
+unfolding record_total
+theorem_strip_delim r = add-sub_cancel (r.prefix_len + r.payload_len) r.delim_len
+
+pub theorem_strip_prefix :
+    (p d : ℕ) → (p + d) - p ≡ d
+theorem_strip_prefix p d = add-sub_cancel_left p d
+
+pub theorem_cursor_budget :
+    (total pos : ℕ) → pos ≤ total → pos + (total - pos) ≡ total
+theorem_cursor_budget _ _ h = add-sub_of_le h
+
+pub theorem_stride_trans :
+    (a b c : ℕ) → a ≤ b → b ≤ c → a ≤ c
+theorem_stride_trans _ _ _ h1 h2 = le_trans h1 h2
+
+pub theorem_concat_assoc :
+    (a b c : ℕ) → (a + b) + c ≡ a + (b + c)
+theorem_concat_assoc a b c = add_assoc a b c
