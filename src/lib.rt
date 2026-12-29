@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-ndjson`: Pure-Rattle NDJSON (`.jsonl`) & RFC 7464 JSON Text Sequences (`0x1E` RS).
+//! `rattle-ndjson`: Production-Grade Pure-Rattle NDJSON (`.jsonl`) & RFC 7464 JSON Text Sequences.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Streaming newline-delimited JSON (`application/x-ndjson`) writer & incremental chunked reader
-//! - RFC 7464 JSON Text Sequences (`application/json-seq`) `0x1E` RS + `0x0A` LF framing & recovery
-//! - Byte-offset cursor tracking for resumable log tailing and chunked HTTP trade exports.
+//! - Streaming `NdjsonEncoder` & incremental `NdjsonDecoder` with CRLF normalization, byte-offset cursor,
+//!   and configurable `max_line_bytes` anti-OOM DoS protection (`feed_checked`)
+//! - Incremental streaming RFC 7464 `JsonSeqDecoder` (`0x1E` RS + `0x0A` LF) with per-spec §2.2
+//!   truncated-record recovery counter & max-record-size guard
+//! - Batch helpers `encode_ndjson`, `encode_json_seq`, and `decode_json_seq`.
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -15,34 +17,76 @@ use std::vec::Vec;
 
 pub const RECORD_SEPARATOR: u8 = 0x1E;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NdjsonError {
+    LineTooLong { limit: usize, observed: usize },
+    InvalidUtf8,
+}
+
 /// Formats a slice of single-line JSON payloads into NDJSON (`\n`-delimited).
 pub fn encode_ndjson(records: &[String]) -> String {
-    let mut out = String::new();
+    let mut enc = NdjsonEncoder::new();
     for rec in records {
-        let compact = rec.replace('\r', "").replace('\n', " ");
-        out.push_str(compact.trim());
-        out.push('\n');
+        enc.push_record(rec);
     }
-    out
+    enc.into_string()
 }
 
 /// Formats a slice of JSON payloads into an RFC 7464 `application/json-seq` byte stream (`0x1E <json> 0x0A`).
 pub fn encode_json_seq(records: &[String]) -> Vec<u8> {
     let mut out = Vec::new();
     for rec in records {
+        let compact = rec.replace('\r', "").replace('\n', " ");
         out.push(RECORD_SEPARATOR);
-        out.extend_from_slice(rec.trim().as_bytes());
+        out.extend_from_slice(compact.trim().as_bytes());
         out.push(b'\n');
     }
     out
 }
 
-/// Incremental streaming NDJSON decoder supporting arbitrary chunk boundaries and byte-offset tracking.
+/// Streaming NDJSON writer that guarantees single-line sanitized framing.
+#[derive(Clone, Debug, Default)]
+pub struct NdjsonEncoder {
+    out: String,
+    count: usize,
+}
+
+impl NdjsonEncoder {
+    pub fn new() -> NdjsonEncoder {
+        NdjsonEncoder { out: String::new(), count: 0 }
+    }
+
+    pub fn push_record(&mut self, json_record: &str) {
+        let compact = json_record.replace('\r', "").replace('\n', " ");
+        let trimmed = compact.trim();
+        if !trimmed.is_empty() {
+            self.out.push_str(trimmed);
+            self.out.push('\n');
+            self.count += 1;
+        }
+    }
+
+    pub fn record_count(&self) -> usize {
+        self.count
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.out
+    }
+
+    pub fn into_string(self) -> String {
+        self.out
+    }
+}
+
+/// Incremental streaming NDJSON decoder supporting arbitrary chunk boundaries, byte-offset cursor,
+/// and optional maximum line size protection.
 #[derive(Clone, Debug)]
 pub struct NdjsonDecoder {
     buf: Vec<u8>,
     bytes_consumed: usize,
     records_emitted: usize,
+    max_line_bytes: Option<usize>,
 }
 
 impl NdjsonDecoder {
@@ -51,6 +95,16 @@ impl NdjsonDecoder {
             buf: Vec::new(),
             bytes_consumed: 0,
             records_emitted: 0,
+            max_line_bytes: None,
+        }
+    }
+
+    pub fn with_max_line_bytes(limit: usize) -> NdjsonDecoder {
+        NdjsonDecoder {
+            buf: Vec::new(),
+            bytes_consumed: 0,
+            records_emitted: 0,
+            max_line_bytes: Some(limit.max(1)),
         }
     }
 
@@ -62,7 +116,11 @@ impl NdjsonDecoder {
         self.records_emitted
     }
 
-    /// Feeds raw bytes and returns all complete non-empty JSON lines decoded so far.
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Feeds raw bytes and returns all complete non-empty UTF-8 JSON lines (skipping invalid UTF-8).
     pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
@@ -90,6 +148,55 @@ impl NdjsonDecoder {
         out
     }
 
+    /// Strict streaming feed enforcing `max_line_bytes` and valid UTF-8 on every line.
+    pub fn feed_checked(&mut self, chunk: &[u8]) -> Result<Vec<String>, NdjsonError> {
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        for i in 0..self.buf.len() {
+            if self.buf[i] == b'\n' {
+                let mut end = i;
+                if end > start && self.buf[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                let line_len = end - start;
+                if let Some(lim) = self.max_line_bytes {
+                    if line_len > lim {
+                        self.buf.drain(0..=i);
+                        return Err(NdjsonError::LineTooLong {
+                            limit: lim,
+                            observed: line_len,
+                        });
+                    }
+                }
+                let line = core::str::from_utf8(&self.buf[start..end]).map_err(|_| {
+                    NdjsonError::InvalidUtf8
+                })?;
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    out.push(String::from(trimmed));
+                    self.records_emitted += 1;
+                }
+                self.bytes_consumed += i + 1 - start;
+                start = i + 1;
+            }
+        }
+        if start > 0 {
+            self.buf.drain(0..start);
+        }
+        if let Some(lim) = self.max_line_bytes {
+            if self.buf.len() > lim {
+                let obs = self.buf.len();
+                self.buf.clear();
+                return Err(NdjsonError::LineTooLong {
+                    limit: lim,
+                    observed: obs,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     /// Flushes any trailing line without a final newline.
     pub fn finish(&mut self) -> Option<String> {
         if self.buf.is_empty() {
@@ -108,32 +215,106 @@ impl NdjsonDecoder {
     }
 }
 
-/// Decodes an RFC 7464 JSON Text Sequence (`0x1E <json> 0x0A`), skipping truncated/empty records per §2.2.
-pub fn decode_json_seq(bytes: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i] != RECORD_SEPARATOR {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        i += 1; // skip RS
-        let start = i;
-        while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != RECORD_SEPARATOR {
-            i += 1;
-        }
-        if i < bytes.len() && bytes[i] == b'\n' {
-            if let Ok(s) = core::str::from_utf8(&bytes[start..i]) {
-                let t = s.trim();
-                if !t.is_empty() {
-                    out.push(String::from(t));
-                }
-            }
-            i += 1;
+/// Incremental streaming RFC 7464 JSON Text Sequence (`0x1E <json> 0x0A`) decoder with §2.2 recovery.
+#[derive(Clone, Debug)]
+pub struct JsonSeqDecoder {
+    in_record: bool,
+    cur: Vec<u8>,
+    max_record_bytes: Option<usize>,
+    oversized: bool,
+    records_emitted: usize,
+    truncated_records: usize,
+}
+
+impl JsonSeqDecoder {
+    pub fn new() -> JsonSeqDecoder {
+        JsonSeqDecoder {
+            in_record: false,
+            cur: Vec::new(),
+            max_record_bytes: None,
+            oversized: false,
+            records_emitted: 0,
+            truncated_records: 0,
         }
     }
+
+    pub fn with_max_record_bytes(limit: usize) -> JsonSeqDecoder {
+        JsonSeqDecoder {
+            in_record: false,
+            cur: Vec::new(),
+            max_record_bytes: Some(limit.max(1)),
+            oversized: false,
+            records_emitted: 0,
+            truncated_records: 0,
+        }
+    }
+
+    pub fn records_emitted(&self) -> usize {
+        self.records_emitted
+    }
+
+    /// Count of malformed / truncated records skipped per RFC 7464 §2.2.
+    pub fn truncated_records(&self) -> usize {
+        self.truncated_records
+    }
+
+    /// Feeds arbitrary bytes and emits all valid completed RFC 7464 records.
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        let mut out = Vec::new();
+        for &b in chunk {
+            if b == RECORD_SEPARATOR {
+                if self.in_record && !self.cur.is_empty() {
+                    self.truncated_records += 1;
+                }
+                self.in_record = true;
+                self.cur.clear();
+                self.oversized = false;
+            } else if b == b'\n' {
+                if self.in_record {
+                    if self.oversized {
+                        self.truncated_records += 1;
+                    } else if let Ok(s) = core::str::from_utf8(&self.cur) {
+                        let t = s.trim();
+                        if !t.is_empty() {
+                            out.push(String::from(t));
+                            self.records_emitted += 1;
+                        }
+                    } else {
+                        self.truncated_records += 1;
+                    }
+                    self.cur.clear();
+                    self.in_record = false;
+                    self.oversized = false;
+                }
+            } else if self.in_record && !self.oversized {
+                if let Some(lim) = self.max_record_bytes {
+                    if self.cur.len() >= lim {
+                        self.oversized = true;
+                        continue;
+                    }
+                }
+                self.cur.push(b);
+            }
+        }
+        out
+    }
+
+    /// Marks stream EOF; any unterminated in-flight record counts as truncated per RFC 7464 §2.2.
+    pub fn finish(&mut self) {
+        if self.in_record && !self.cur.is_empty() {
+            self.truncated_records += 1;
+        }
+        self.cur.clear();
+        self.in_record = false;
+        self.oversized = false;
+    }
+}
+
+/// Decodes an RFC 7464 JSON Text Sequence (`0x1E <json> 0x0A`), skipping truncated/empty records per §2.2.
+pub fn decode_json_seq(bytes: &[u8]) -> Vec<String> {
+    let mut dec = JsonSeqDecoder::new();
+    let out = dec.feed(bytes);
+    dec.finish();
     out
 }
 
@@ -165,5 +346,89 @@ mod tests {
         let seq = encode_json_seq(&recs);
         assert_eq!(seq[0], RECORD_SEPARATOR);
         assert_eq!(decode_json_seq(&seq), recs);
+    }
+
+    #[test]
+    fn ndjson_decoder_handles_crlf_blank_lines_and_trailing_unterminated_record() {
+        let raw = b"{\"a\":1}\r\n\r\n  \r\n{\"b\":2}\n{\"c\":3}";
+        let mut dec = NdjsonDecoder::new();
+        let mut rows = Vec::new();
+        for &byte in raw {
+            rows.extend(dec.feed(&[byte]));
+        }
+        if let Some(tail) = dec.finish() {
+            rows.push(tail);
+        }
+        assert_eq!(
+            rows,
+            vec![
+                String::from("{\"a\":1}"),
+                String::from("{\"b\":2}"),
+                String::from("{\"c\":3}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ndjson_checked_enforces_max_line_limit_and_utf8() {
+        let mut dec = NdjsonDecoder::with_max_line_bytes(16);
+        assert_eq!(
+            dec.feed_checked(b"{\"ok\":1}\n").unwrap(),
+            vec![String::from("{\"ok\":1}")]
+        );
+        assert!(matches!(
+            dec.feed_checked(b"{\"this_line_exceeds_16_bytes\":true}\n"),
+            Err(NdjsonError::LineTooLong { limit: 16, .. })
+        ));
+        let mut utf_dec = NdjsonDecoder::with_max_line_bytes(64);
+        assert_eq!(utf_dec.feed_checked(&[0xff, 0xfe, b'\n']), Err(NdjsonError::InvalidUtf8));
+    }
+
+    #[test]
+    fn streaming_json_seq_recovers_from_truncated_records_and_garbage_prefix() {
+        // Garbage before first RS, then truncated record (missing LF), then valid record, then EOF truncated
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"junk-prefix");
+        wire.push(RECORD_SEPARATOR);
+        wire.extend_from_slice(b"{\"partial\":true"); // no LF before next RS -> truncated!
+        wire.push(RECORD_SEPARATOR);
+        wire.extend_from_slice(b"{\"valid\":42}\n");
+        wire.push(RECORD_SEPARATOR);
+        wire.extend_from_slice(b"{\"eof_cut\":1");
+
+        let mut dec = JsonSeqDecoder::new();
+        let mut out = Vec::new();
+        for chunk in wire.chunks(3) {
+            out.extend(dec.feed(chunk));
+        }
+        dec.finish();
+        assert_eq!(out, vec![String::from("{\"valid\":42}")]);
+        assert_eq!(dec.records_emitted(), 1);
+        assert_eq!(dec.truncated_records(), 2);
+    }
+
+    #[test]
+    fn json_seq_max_record_limit_skips_oversized_records_without_oom() {
+        let mut wire = Vec::new();
+        wire.push(RECORD_SEPARATOR);
+        wire.extend_from_slice(b"{\"huge\":\"0123456789abcdef0123456789\"}\n");
+        wire.push(RECORD_SEPARATOR);
+        wire.extend_from_slice(b"{\"small\":1}\n");
+
+        let mut dec = JsonSeqDecoder::with_max_record_bytes(16);
+        let out = dec.feed(&wire);
+        assert_eq!(out, vec![String::from("{\"small\":1}")]);
+        assert_eq!(dec.truncated_records(), 1);
+    }
+
+    #[test]
+    fn ndjson_encoder_sanitizes_embedded_newlines() {
+        let mut enc = NdjsonEncoder::new();
+        enc.push_record("{\n  \"k\": 1\r\n}");
+        enc.push_record("   "); // ignored
+        enc.push_record("{\"k\":2}");
+        assert_eq!(enc.record_count(), 2);
+        let s = enc.into_string();
+        assert_eq!(s.lines().count(), 2);
     }
 }
